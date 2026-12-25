@@ -43,6 +43,31 @@ _TOOL_CALL_CLOSE_RE = re.compile(r"\s*</tool_call>")
 # A JSON object that opens a line, optionally inside a ``` fence: an untagged tool call.
 _UNTAGGED_CALL_RE = re.compile(r"(?m)^[ \t]*(?:```[a-zA-Z]*[ \t]*\n[ \t]*)?\{")
 _FENCE_CLOSE_RE = re.compile(r"\s*```")
+# Cursor reports account billing/quota walls as ordinary reply text with stopReason "end_turn",
+# so Hermes would treat them as a successful answer and never fall back. Closed list: only strings
+# seen in real sessions. Matched against the WHOLE reply (trimmed, case-insensitive, optional
+# trailing period), never as a substring of a longer answer.
+CURSOR_BILLING_SENTINELS = ("add a payment method to continue",)
+
+
+class CursorBillingError(RuntimeError):
+    """Cursor account billing/quota wall. Carries ``status_code=402`` and a message containing
+    "payment required", so agent.error_classifier lands in the HTTP-402 branch (``_classify_402`` ->
+    ``_V_BILLING``: reason billing, should_fallback + should_rotate_credential, not billing_unverified)."""
+
+    status_code = 402
+
+    def __init__(self, provider_text: str):
+        self.provider_text = provider_text
+        super().__init__(f"Cursor payment required (billing wall): {provider_text}")
+
+
+def _billing_wall_text(text: str) -> str | None:
+    cleaned = (text or "").strip()
+    bare = cleaned[:-1].rstrip() if cleaned.endswith(".") else cleaned
+    return cleaned if bare.lower() in CURSOR_BILLING_SENTINELS else None
+
+
 _DEFAULT_MODE = "agent"  # measured: ask mode made gpt-5.6-sol refuse the bridge 2/5; the deny list is the real fence
 # Cursor's harness prompt pushes its native tools (Shell, Read, Edit...). Those are
 # cancelled by the shim, so the model must route every action through Hermes instead.
@@ -424,6 +449,8 @@ def _make_client_class():
             response_text, reasoning = self._run_prompt(
                 prompt_text, timeout_seconds=_effective_timeout(timeout), model=model, tool_names=names)
             tool_calls, cleaned = extract_tool_calls(response_text, names)
+            if not tool_calls and (wall := _billing_wall_text(cleaned)) is not None:
+                raise CursorBillingError(wall)
             message = SimpleNamespace(content=cleaned, tool_calls=tool_calls, reasoning=reasoning or None,
                                       reasoning_content=reasoning or None, reasoning_details=None)
             completion = SimpleNamespace(

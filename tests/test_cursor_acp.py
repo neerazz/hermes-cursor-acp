@@ -349,6 +349,88 @@ def test_usage_is_none_so_hermes_marks_provider_usage_less(plugin, tmp_path, mon
     assert noted == [True]
 
 
+
+BILLING_TEXT = "Add a payment method to continue"
+
+
+def _client_with_reply(plugin, tmp_path, monkeypatch, reply):
+    client = plugin._make_client_class()(command="agent", acp_cwd=str(tmp_path))
+    monkeypatch.setattr(client, "_run_prompt", lambda *a, **k: (reply, ""))
+    return client
+
+
+def _stream_text(chunks):
+    return "".join(getattr(c.choices[0].delta, "content", None) or "" for c in chunks if c.choices)
+
+
+def _create(client, stream):
+    return client.chat.completions.create(model="grok-4.7", stream=stream,
+                                          messages=[{"role": "user", "content": "hi"}])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reply", [
+    BILLING_TEXT, BILLING_TEXT + ".", "  add a PAYMENT method to continue.\n", "ADD A PAYMENT METHOD TO CONTINUE",
+])
+def test_billing_wall_reply_raises(plugin, tmp_path, monkeypatch, stream, reply):
+    client = _client_with_reply(plugin, tmp_path, monkeypatch, reply)
+    with pytest.raises(Exception) as ei:
+        resp = _create(client, stream)
+        list(resp) if stream else None  # a lazily-raising stream must still raise
+    assert BILLING_TEXT.lower() in str(ei.value).lower()
+    assert "secret" not in str(ei.value).lower()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reply", [
+    "To fix this, Add a payment method to continue using the API. Then retry.",
+    "The message 'Add a payment method to continue' means your plan lapsed.",
+    "Add a payment method to continue\nand then restart.",
+])
+def test_longer_answer_mentioning_phrase_does_not_raise(plugin, tmp_path, monkeypatch, stream, reply):
+    client = _client_with_reply(plugin, tmp_path, monkeypatch, reply)
+    resp = _create(client, stream)
+    if stream:
+        assert _stream_text(resp) == reply
+    else:
+        assert resp.choices[0].message.content == reply
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_normal_reply_unchanged(plugin, tmp_path, monkeypatch, stream):
+    client = _client_with_reply(plugin, tmp_path, monkeypatch, "hello")
+    resp = _create(client, stream)
+    if stream:
+        assert _stream_text(resp) == "hello"
+    else:
+        assert resp.choices[0].message.content == "hello" and resp.choices[0].finish_reason == "stop"
+
+
+def test_tool_call_reply_unchanged(plugin, tmp_path, monkeypatch):
+    reply = ('<tool_call>{"id": "call_1", "type": "function", "function": '
+             '{"name": "terminal", "arguments": "{\\"command\\": \\"ls\\"}"}}</tool_call>')
+    client = _client_with_reply(plugin, tmp_path, monkeypatch, reply)
+    resp = _create(client, False)
+    assert resp.choices[0].finish_reason == "tool_calls"
+    assert resp.choices[0].message.tool_calls[0].function.name == "terminal"
+
+
+def test_billing_error_is_classified_billing_by_real_hermes_classifier(plugin, tmp_path, monkeypatch):
+    from agent.error_classifier import FailoverReason, classify_api_error
+
+    client = _client_with_reply(plugin, tmp_path, monkeypatch, BILLING_TEXT)
+    with pytest.raises(Exception) as ei:
+        _create(client, False)
+    c = classify_api_error(ei.value, provider="cursor-acp", model="grok-4.7")
+    assert c.reason == FailoverReason.billing
+    assert c.should_fallback is True
+    assert c.should_rotate_credential is True
+    assert c.retryable is False
+    assert c.billing_unverified is False
+    assert c.status_code == 402
+    assert BILLING_TEXT in c.message
+
+
 @pytest.mark.parametrize(
     "text, names",
     [
